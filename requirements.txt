@@ -7,3 +7,8 @@ shapely
 numpy
 Pillow
 pyarrow
+rasterio
+matplotlib
+pystac-client
+planetary-computer
+requests
