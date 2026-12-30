@@ -12,5 +12,3 @@ matplotlib
 pystac-client
 planetary-computer
 requests
-folium
-streamlit-folium
