@@ -9,7 +9,10 @@ import streamlit as st
 import streamlit.components.v1 as components
 import geopandas as gpd
 import pandas as pd
-from shapely.geometry import box, mapping
+import folium
+from folium.plugins import Draw
+from streamlit_folium import st_folium
+from shapely.geometry import box, mapping, shape
 from shapely.validation import make_valid
 from shapely import wkt
 import numpy as np
@@ -62,7 +65,6 @@ def github_subir_archivo(ruta_local, mensaje_commit="Actualización desde Geopor
     token, repo, branch = get_github_config()
     if not token or not repo:
         return False
-    # Normalizar ruta a formato POSIX para la API de GitHub
     ruta_repo = ruta_local.replace("\\", "/").lstrip("./")
     url = f"https://api.github.com/repos/{repo}/contents/{ruta_repo}"
     headers = {
@@ -73,7 +75,6 @@ def github_subir_archivo(ruta_local, mensaje_commit="Actualización desde Geopor
         with open(ruta_local, "rb") as f:
             contenido_b64 = base64.b64encode(f.read()).decode("utf-8")
 
-        # Obtener SHA si el archivo ya existe para poder sobrescribirlo
         sha = None
         r_get = requests.get(url, headers=headers, params={"ref": branch}, timeout=15)
         if r_get.status_code == 200:
@@ -118,7 +119,6 @@ def github_descargar_archivo(ruta_local):
     return False
 
 def cargar_db():
-    # Si no existe localmente, intentar traerlo de GitHub
     if not os.path.exists(DB_FILE):
         github_descargar_archivo(DB_FILE)
 
@@ -165,177 +165,276 @@ def limpiar_gdf_para_utm(gdf, epsg_destino=32720):
     return gdf
 
 # -------------------------------------------------------------
-# FORMULARIO REUTILIZABLE DE CARGA DE LOTES (ADMIN Y CLIENTE)
+# FORMULARIO REUTILIZABLE DE CARGA DE LOTES (DIBUJAR O SUBIR)
 # -------------------------------------------------------------
 def render_formulario_carga(target_client, target_campo, key_prefix="adm"):
     target_lote = st.text_input("Nombre del Lote (ej: Lote 1 - Maíz 26/27)", key=f"{key_prefix}_lote").strip()
     tipo_cultivo = st.selectbox("Cultivo:", ["Soja", "Maíz", "Trigo"], key=f"{key_prefix}_cultivo")
 
-    uploaded_files = st.file_uploader(
-        "Subir Mapas Vectoriales: Contorno, Semilla, Urea y/o Rinde (.zip con SHP o .kml/.shp)",
-        type=["zip", "kml", "shp"],
-        accept_multiple_files=True,
-        key=f"{key_prefix}_files"
+    modo_carga = st.radio(
+        "¿Cómo querés cargar el lote?",
+        ["📁 Subir archivo (.zip / .kml / .shp)", "✏️ Dibujar lote en el mapa"],
+        horizontal=True,
+        key=f"{key_prefix}_modo_carga"
     )
 
-    if uploaded_files and target_lote:
-        gdfs = []
-        with tempfile.TemporaryDirectory() as tmpdir:
-            for file in uploaded_files:
-                if file.name.endswith('.zip'):
-                    sub_dir = os.path.join(tmpdir, file.name.replace('.zip', ''))
-                    os.makedirs(sub_dir, exist_ok=True)
-                    zip_path = os.path.join(sub_dir, file.name)
-                    with open(zip_path, "wb") as f:
-                        f.write(file.getbuffer())
-                    with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                        zip_ref.extractall(sub_dir)
-                    for root, _, files in os.walk(sub_dir):
-                        for shp in [fn for fn in files if fn.endswith('.shp')]:
-                            gdfs.append(gpd.read_file(os.path.join(root, shp), on_invalid="ignore"))
-                elif file.name.endswith('.kml'):
-                    kml_path = os.path.join(tmpdir, file.name)
-                    with open(kml_path, "wb") as f:
-                        f.write(file.getbuffer())
-                    gdfs.append(gpd.read_file(kml_path, driver='KML', on_invalid="ignore"))
-                elif file.name.endswith('.shp'):
-                    shp_path = os.path.join(tmpdir, file.name)
-                    with open(shp_path, "wb") as f:
-                        f.write(file.getbuffer())
-                    gdfs.append(gpd.read_file(shp_path, on_invalid="ignore"))
+    if modo_carga == "✏️ Dibujar lote en el mapa":
+        st.caption("Hacé clic en el ícono de polígono o rectángulo (izquierda del mapa), marcá los vértices del lote y cerralo en el primer punto.")
+        m = folium.Map(
+            location=[-32.37, -62.31],  # Centrado en Noetinger, Córdoba
+            zoom_start=12,
+            tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
+            attr="Google Satellite"
+        )
+        Draw(
+            export=False,
+            draw_options={
+                "polyline": False,
+                "circle": False,
+                "rectangle": True,
+                "circlemarker": False,
+                "marker": False,
+                "polygon": {"allowIntersection": False, "showArea": True}
+            },
+            edit_options={
+                "edit": {
+                    "poly": {"allowIntersection": False}
+                },
+                "remove": True
+            }
+        ).add_to(m)
 
-            if not gdfs:
-                st.error("No se encontraron archivos vectoriales válidos (.shp o .kml).")
-                return
 
-            todas_cols = list(dict.fromkeys([c for g in gdfs for c in g.columns if c != 'geometry']))
+        salida_mapa = st_folium(
+            m,
+            width=None,
+            height=480,
+            returned_objects=["all_drawings"],
+            key=f"{key_prefix}_draw_map"
+        )
 
-            st.markdown("---")
-            col_m1, col_m2, col_m3 = st.columns(3)
 
-            with col_m1:
-                SIN_DOSIS = "(Sin mapa de semilla / dosis)"
-                opciones_dosis = [SIN_DOSIS] + todas_cols
-                idx_s = next((i + 1 for i, c in enumerate(todas_cols) if any(k in c.lower() for k in ['prop', 'meta', 'dosis', 'sem'])), 0)
-                col_dosis_sel = st.selectbox("1. Columna Semilla / Dosis:", opciones_dosis, index=idx_s, key=f"{key_prefix}_dosis")
-                unidad_dosis = st.radio(
-                    "Unidad de Semilla:",
-                    ["Semillas / metro", "Miles de semillas / m (0.02 = 20 sem/m)", "kg / ha", "Dosis Directa"],
-                    key=f"{key_prefix}_unidad"
-                )
+        # Leer siempre la versión más reciente (incluye vértices editados)
+        dibujos = salida_mapa.get("all_drawings") if salida_mapa else None
+        geom_geojson = None
+        if dibujos:
+            geom_geojson = dibujos[-1]["geometry"]
+        elif salida_mapa and salida_mapa.get("last_active_drawing"):
+            geom_geojson = salida_mapa["last_active_drawing"]["geometry"]
 
-            with col_m2:
-                SIN_UREA = "(Sin mapa de urea / fertilizante)"
-                opciones_urea = [SIN_UREA] + todas_cols
-                idx_u = next((i + 1 for i, c in enumerate(todas_cols) if any(k in c.lower() for k in ['urea', 'nitro', 'uan', 'fert', 'part'])), 0)
-                col_urea_sel = st.selectbox("2. Columna Urea / Fertilizante (Opcional):", opciones_urea, index=idx_u, key=f"{key_prefix}_urea")
+        if geom_geojson:
+            if st.button("🚀 Guardar Lote Dibujado", type="primary", key=f"{key_prefix}_btn_draw"):
+                # ... acá sigue igual el código de guardado que ya tenés
 
-            with col_m3:
-                SIN_RINDE = "(Sin mapa de rinde / Solo seguimiento)"
-                opciones_rinde = [SIN_RINDE] + todas_cols
-                idx_r = next((i + 1 for i, c in enumerate(todas_cols) if any(k in c.lower() for k in ['seco', 'rinde', 'masa', 'yield'])), 0)
-                col_rinde_sel = st.selectbox("3. Columna de Rendimiento (Opcional):", opciones_rinde, index=idx_r, key=f"{key_prefix}_rinde")
 
-            if st.button("🚀 Procesar y Guardar Lote Definitivo", type="primary", key=f"{key_prefix}_btn_proc"):
-                with st.spinner("Generando grilla 10x10m y guardando en la nube..."):
-                    base_gdf = limpiar_gdf_para_utm(gdfs[0], epsg_destino=32720)
-                    if base_gdf.empty:
-                        st.error("El archivo base no contiene geometrías válidas.")
-                        return
+    
+                if not target_lote:
+                    st.error("Primero escribí el nombre del lote arriba.")
+                else:
+                    with st.spinner("Generando grilla 10x10m y guardando en la nube..."):
+                        geom = shape(geom_geojson)
+                        gdf_draw = gpd.GeoDataFrame({"geometry": [geom]}, crs="EPSG:4326")
+                        base_gdf = limpiar_gdf_para_utm(gdf_draw, epsg_destino=32720)
+                        if base_gdf.empty:
+                            st.error("El polígono dibujado no es válido.")
+                            return
 
-                    xmin, ymin, xmax, ymax = base_gdf.total_bounds
-                    if not np.all(np.isfinite([xmin, ymin, xmax, ymax])) or xmin >= xmax or ymin >= ymax:
-                        st.error(f"Las coordenadas del archivo no son válidas (bounds: {xmin}, {ymin}, {xmax}, {ymax}).")
-                        return
+                        xmin, ymin, xmax, ymax = base_gdf.total_bounds
+                        grid_size = 10
+                        cols = np.arange(xmin, xmax, grid_size)
+                        rows = np.arange(ymin, ymax, grid_size)
+                        polygons = [box(x, y, x + grid_size, y + grid_size) for x in cols for y in rows]
+                        grid = gpd.GeoDataFrame({'geometry': polygons}, crs=base_gdf.crs)
+                        grid_clipped = gpd.clip(grid, base_gdf)
 
-                    grid_size = 10
-                    cols = np.arange(xmin, xmax, grid_size)
-                    rows = np.arange(ymin, ymax, grid_size)
-                    polygons = [box(x, y, x + grid_size, y + grid_size) for x in cols for y in rows]
-                    grid = gpd.GeoDataFrame({'geometry': polygons}, crs=base_gdf.crs)
-                    grid_clipped = gpd.clip(grid, base_gdf)
+                        grid_clipped['Rinde_tn'] = np.nan
+                        grid_clipped['Dosis_Procesada'] = 0.0
+                        grid_clipped['Dosis_Urea'] = np.nan
 
-                    joined = grid_clipped.copy()
-                    for idx, gdf in enumerate(gdfs):
-                        gdf_utm = limpiar_gdf_para_utm(gdf, epsg_destino=32720)
-                        if not gdf_utm.empty:
-                            for col_idx in ['index_right', 'index_left']:
-                                if col_idx in joined.columns:
-                                    joined = joined.drop(columns=[col_idx])
-                                if col_idx in gdf_utm.columns:
-                                    gdf_utm = gdf_utm.drop(columns=[col_idx])
-                            joined = gpd.sjoin(joined, gdf_utm, how="left", predicate="intersects", rsuffix=f"_{idx}")
+                        folder_path = os.path.join(DATA_DIR, target_client, target_campo.replace(" ", "_"))
+                        os.makedirs(folder_path, exist_ok=True)
+                        base_name = target_lote.replace(' ', '_')
+                        full_file_path = os.path.join(folder_path, f"{base_name}.parquet")
+                        gdf_save = grid_clipped[['geometry', 'Rinde_tn', 'Dosis_Procesada', 'Dosis_Urea']].to_crs(epsg=4326)
+                        gdf_save.to_parquet(full_file_path)
 
-                    def buscar_col(df, nombre_col):
-                        if nombre_col in df.columns:
-                            return nombre_col
-                        matches = [c for c in df.columns if c.startswith(f"{nombre_col}_")]
-                        return matches[0] if matches else None
+                        sincronizado_gh = github_subir_archivo(
+                            full_file_path,
+                            f"Guardar lote dibujado {target_client}/{target_campo}/{target_lote}"
+                        )
 
-                    tiene_rinde = col_rinde_sel != SIN_RINDE
-                    col_r_real = buscar_col(joined, col_rinde_sel) if tiene_rinde else None
-                    if col_r_real:
-                        joined['Rinde_tn'] = pd.to_numeric(joined[col_r_real].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
-                    else:
-                        joined['Rinde_tn'] = np.nan
-                        tiene_rinde = False
+                        contorno_wkt = gdf_save.geometry.unary_union.convex_hull.wkt
+                        db["estructura"].setdefault(target_client, {}).setdefault(target_campo, {})[target_lote] = {
+                            "archivo": full_file_path,
+                            "cultivo": tipo_cultivo,
+                            "contorno_wkt": contorno_wkt,
+                            "tiene_rinde": False,
+                            "tiene_urea": False
+                        }
+                        guardar_db(db)
+                        msg_nube = " (Respaldado en GitHub ✅)" if sincronizado_gh else " (Guardado en local)"
+                        st.success(f"¡Lote '{target_lote}' guardado en Modo Seguimiento!{msg_nube}")
 
-                    col_d_real = buscar_col(joined, col_dosis_sel) if col_dosis_sel != SIN_DOSIS else None
-                    if col_d_real:
-                        raw_dosis = pd.to_numeric(joined[col_d_real].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
-                        if unidad_dosis == "Miles de semillas / m (0.02 = 20 sem/m)":
-                            joined['Dosis_Procesada'] = raw_dosis * 1000.0
-                        else:
-                            joined['Dosis_Procesada'] = raw_dosis
-                    else:
-                        joined['Dosis_Procesada'] = 0.0
+    else:
+        uploaded_files = st.file_uploader(
+            "Subir Mapas Vectoriales: Contorno, Semilla, Urea y/o Rinde (.zip con SHP o .kml/.shp)",
+            type=["zip", "kml", "shp"],
+            accept_multiple_files=True,
+            key=f"{key_prefix}_files"
+        )
 
-                    tiene_urea = col_urea_sel != SIN_UREA
-                    col_u_real = buscar_col(joined, col_urea_sel) if tiene_urea else None
-                    if col_u_real:
-                        joined['Dosis_Urea'] = pd.to_numeric(joined[col_u_real].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
-                    else:
-                        joined['Dosis_Urea'] = np.nan
-                        tiene_urea = False
+        if uploaded_files and target_lote:
+            gdfs = []
+            with tempfile.TemporaryDirectory() as tmpdir:
+                for file in uploaded_files:
+                    if file.name.endswith('.zip'):
+                        sub_dir = os.path.join(tmpdir, file.name.replace('.zip', ''))
+                        os.makedirs(sub_dir, exist_ok=True)
+                        zip_path = os.path.join(sub_dir, file.name)
+                        with open(zip_path, "wb") as f:
+                            f.write(file.getbuffer())
+                        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                            zip_ref.extractall(sub_dir)
+                        for root, _, files in os.walk(sub_dir):
+                            for shp in [fn for fn in files if fn.endswith('.shp')]:
+                                gdfs.append(gpd.read_file(os.path.join(root, shp), on_invalid="ignore"))
+                    elif file.name.endswith('.kml'):
+                        kml_path = os.path.join(tmpdir, file.name)
+                        with open(kml_path, "wb") as f:
+                            f.write(file.getbuffer())
+                        gdfs.append(gpd.read_file(kml_path, driver='KML', on_invalid="ignore"))
+                    elif file.name.endswith('.shp'):
+                        shp_path = os.path.join(tmpdir, file.name)
+                        with open(shp_path, "wb") as f:
+                            f.write(file.getbuffer())
+                        gdfs.append(gpd.read_file(shp_path, on_invalid="ignore"))
 
-                    folder_path = os.path.join(DATA_DIR, target_client, target_campo.replace(" ", "_"))
-                    os.makedirs(folder_path, exist_ok=True)
+                if not gdfs:
+                    st.error("No se encontraron archivos vectoriales válidos (.shp o .kml).")
+                    return
 
-                    base_name = target_lote.replace(' ', '_')
-                    full_file_path = os.path.join(folder_path, f"{base_name}.parquet")
-                    gdf_save = joined[['geometry', 'Rinde_tn', 'Dosis_Procesada', 'Dosis_Urea']].to_crs(epsg=4326)
-                    gdf_save.to_parquet(full_file_path)
+                todas_cols = list(dict.fromkeys([c for g in gdfs for c in g.columns if c != 'geometry']))
 
-                    # Subir el .parquet al repositorio privado de GitHub
-                    sincronizado_gh = github_subir_archivo(
-                        full_file_path,
-                        f"Guardar lote {target_client}/{target_campo}/{target_lote}"
+                st.markdown("---")
+                col_m1, col_m2, col_m3 = st.columns(3)
+
+                with col_m1:
+                    SIN_DOSIS = "(Sin mapa de semilla / dosis)"
+                    opciones_dosis = [SIN_DOSIS] + todas_cols
+                    idx_s = next((i + 1 for i, c in enumerate(todas_cols) if any(k in c.lower() for k in ['prop', 'meta', 'dosis', 'sem'])), 0)
+                    col_dosis_sel = st.selectbox("1. Columna Semilla / Dosis:", opciones_dosis, index=idx_s, key=f"{key_prefix}_dosis")
+                    unidad_dosis = st.radio(
+                        "Unidad de Semilla:",
+                        ["Semillas / metro", "Miles de semillas / m (0.02 = 20 sem/m)", "kg / ha", "Dosis Directa"],
+                        key=f"{key_prefix}_unidad"
                     )
 
-                    contorno_wkt = gdf_save.geometry.unary_union.convex_hull.wkt
+                with col_m2:
+                    SIN_UREA = "(Sin mapa de urea / fertilizante)"
+                    opciones_urea = [SIN_UREA] + todas_cols
+                    idx_u = next((i + 1 for i, c in enumerate(todas_cols) if any(k in c.lower() for k in ['urea', 'nitro', 'uan', 'fert', 'part'])), 0)
+                    col_urea_sel = st.selectbox("2. Columna Urea / Fertilizante (Opcional):", opciones_urea, index=idx_u, key=f"{key_prefix}_urea")
 
-                    if target_client not in db["estructura"]:
-                        db["estructura"][target_client] = {}
-                    if target_campo not in db["estructura"][target_client]:
-                        db["estructura"][target_client][target_campo] = {}
+                with col_m3:
+                    SIN_RINDE = "(Sin mapa de rinde / Solo seguimiento)"
+                    opciones_rinde = [SIN_RINDE] + todas_cols
+                    idx_r = next((i + 1 for i, c in enumerate(todas_cols) if any(k in c.lower() for k in ['seco', 'rinde', 'masa', 'yield'])), 0)
+                    col_rinde_sel = st.selectbox("3. Columna de Rendimiento (Opcional):", opciones_rinde, index=idx_r, key=f"{key_prefix}_rinde")
 
-                    db["estructura"][target_client][target_campo][target_lote] = {
-                        "archivo": full_file_path,
-                        "cultivo": tipo_cultivo,
-                        "contorno_wkt": contorno_wkt,
-                        "tiene_rinde": tiene_rinde,
-                        "tiene_urea": tiene_urea
-                    }
-                    guardar_db(db)
+                if st.button("🚀 Procesar y Guardar Lote Definitivo", type="primary", key=f"{key_prefix}_btn_proc"):
+                    with st.spinner("Generando grilla 10x10m y guardando en la nube..."):
+                        base_gdf = limpiar_gdf_para_utm(gdfs[0], epsg_destino=32720)
+                        if base_gdf.empty:
+                            st.error("El archivo base no contiene geometrías válidas.")
+                            return
 
-                    capas_activas = ["Contorno/Semilla"]
-                    if tiene_urea:
-                        capas_activas.append("Urea")
-                    if tiene_rinde:
-                        capas_activas.append("Rinde + Economía")
+                        xmin, ymin, xmax, ymax = base_gdf.total_bounds
+                        if not np.all(np.isfinite([xmin, ymin, xmax, ymax])) or xmin >= xmax or ymin >= ymax:
+                            st.error(f"Las coordenadas del archivo no son válidas (bounds: {xmin}, {ymin}, {xmax}, {ymax}).")
+                            return
 
-                    msg_nube = " (Respaldado en GitHub privado ✅)" if sincronizado_gh else " (Guardado en local)"
-                    st.success(f"¡Lote '{target_lote}' guardado con: {', '.join(capas_activas)}!{msg_nube}")
+                        grid_size = 10
+                        cols = np.arange(xmin, xmax, grid_size)
+                        rows = np.arange(ymin, ymax, grid_size)
+                        polygons = [box(x, y, x + grid_size, y + grid_size) for x in cols for y in rows]
+                        grid = gpd.GeoDataFrame({'geometry': polygons}, crs=base_gdf.crs)
+                        grid_clipped = gpd.clip(grid, base_gdf)
+
+                        joined = grid_clipped.copy()
+                        for idx, gdf in enumerate(gdfs):
+                            gdf_utm = limpiar_gdf_para_utm(gdf, epsg_destino=32720)
+                            if not gdf_utm.empty:
+                                for col_idx in ['index_right', 'index_left']:
+                                    if col_idx in joined.columns:
+                                        joined = joined.drop(columns=[col_idx])
+                                    if col_idx in gdf_utm.columns:
+                                        gdf_utm = gdf_utm.drop(columns=[col_idx])
+                                joined = gpd.sjoin(joined, gdf_utm, how="left", predicate="intersects", rsuffix=f"_{idx}")
+
+                        def buscar_col(df, nombre_col):
+                            if nombre_col in df.columns:
+                                return nombre_col
+                            matches = [c for c in df.columns if c.startswith(f"{nombre_col}_")]
+                            return matches[0] if matches else None
+
+                        tiene_rinde = col_rinde_sel != SIN_RINDE
+                        col_r_real = buscar_col(joined, col_rinde_sel) if tiene_rinde else None
+                        if col_r_real:
+                            joined['Rinde_tn'] = pd.to_numeric(joined[col_r_real].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
+                        else:
+                            joined['Rinde_tn'] = np.nan
+                            tiene_rinde = False
+
+                        col_d_real = buscar_col(joined, col_dosis_sel) if col_dosis_sel != SIN_DOSIS else None
+                        if col_d_real:
+                            raw_dosis = pd.to_numeric(joined[col_d_real].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
+                            if unidad_dosis == "Miles de semillas / m (0.02 = 20 sem/m)":
+                                joined['Dosis_Procesada'] = raw_dosis * 1000.0
+                            else:
+                                joined['Dosis_Procesada'] = raw_dosis
+                        else:
+                            joined['Dosis_Procesada'] = 0.0
+
+                        tiene_urea = col_urea_sel != SIN_UREA
+                        col_u_real = buscar_col(joined, col_urea_sel) if tiene_urea else None
+                        if col_u_real:
+                            joined['Dosis_Urea'] = pd.to_numeric(joined[col_u_real].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
+                        else:
+                            joined['Dosis_Urea'] = np.nan
+                            tiene_urea = False
+
+                        folder_path = os.path.join(DATA_DIR, target_client, target_campo.replace(" ", "_"))
+                        os.makedirs(folder_path, exist_ok=True)
+
+                        base_name = target_lote.replace(' ', '_')
+                        full_file_path = os.path.join(folder_path, f"{base_name}.parquet")
+                        gdf_save = joined[['geometry', 'Rinde_tn', 'Dosis_Procesada', 'Dosis_Urea']].to_crs(epsg=4326)
+                        gdf_save.to_parquet(full_file_path)
+
+                        sincronizado_gh = github_subir_archivo(
+                            full_file_path,
+                            f"Guardar lote {target_client}/{target_campo}/{target_lote}"
+                        )
+
+                        contorno_wkt = gdf_save.geometry.unary_union.convex_hull.wkt
+
+                        db["estructura"].setdefault(target_client, {}).setdefault(target_campo, {})[target_lote] = {
+                            "archivo": full_file_path,
+                            "cultivo": tipo_cultivo,
+                            "contorno_wkt": contorno_wkt,
+                            "tiene_rinde": tiene_rinde,
+                            "tiene_urea": tiene_urea
+                        }
+                        guardar_db(db)
+
+                        capas_activas = ["Contorno/Semilla"]
+                        if tiene_urea:
+                            capas_activas.append("Urea")
+                        if tiene_rinde:
+                            capas_activas.append("Rinde + Economía")
+
+                        msg_nube = " (Respaldado en GitHub ✅)" if sincronizado_gh else " (Guardado en local)"
+                        st.success(f"¡Lote '{target_lote}' guardado con: {', '.join(capas_activas)}!{msg_nube}")
 
 # -------------------------------------------------------------
 # MOTOR SATELITAL SENTINEL-2 EN VIVO (PLANETARY COMPUTER STAC)
@@ -776,7 +875,7 @@ else:
     tab_visor, tab_cargar = st.tabs(["🛰️ Mis Lotes y Comparador", "➕ Agregar mi propio lote"])
 
     with tab_cargar:
-        st.subheader("Subí tus propios lotes para monitoreo satelital")
+        st.subheader("Subí o dibujá tus propios lotes para monitoreo satelital")
         st.caption("Todo lo que cargues acá queda guardado de forma privada solo en tu cuenta.")
 
         col_cc1, col_cc2 = st.columns(2)
@@ -800,11 +899,11 @@ else:
         if campo_destino_cli and campo_destino_cli in db["estructura"].get(client_id, {}):
             render_formulario_carga(client_id, campo_destino_cli, key_prefix="cli")
         elif campo_elegido == opcion_nuevo:
-            st.info("Escribí el nombre de tu campo y tocá 'Crear Campo' para poder subir el lote.")
+            st.info("Escribí el nombre de tu campo y tocá 'Crear Campo' para poder cargar o dibujar el lote.")
 
     with tab_visor:
         if not estructura_cliente:
-            st.info("Aún no tenés campos cargados. Usá la pestaña **➕ Agregar mi propio lote** para subir el primero.")
+            st.info("Aún no tenés campos cargados. Usá la pestaña **➕ Agregar mi propio lote** para subir o dibujar el primero.")
             st.stop()
 
         st.sidebar.header("📁 Selección de Campo y Lote")
@@ -819,7 +918,6 @@ else:
         cultivo = info_lote["cultivo"]
 
         file_path = info_lote["archivo"]
-        # Si el archivo no está localmente (ej. tras un reinicio de Streamlit Cloud), bajarlo de GitHub
         if not os.path.exists(file_path):
             with st.spinner("Descargando datos del lote desde la nube..."):
                 github_descargar_archivo(file_path)
